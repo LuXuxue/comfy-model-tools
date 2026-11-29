@@ -1,19 +1,21 @@
 """INT8 + ConvRot quantizer for comfy-kitchen — auto layer detection (no per-model recipe).
 
 Quantizes the per-token block linears (attention + FFN), passes everything else through.
-Recipe: fp32 upcast, block-Hadamard rotation at the per-layer best power-of-4 groupsize,
-per-channel absmax scale, embedded `<layer>.comfy_quant` config.
+Default: fp32 upcast, block-Hadamard rotation at the best power-of-4 groupsize, per-channel
+scale, embedded `<layer>.comfy_quant` config. Packed 3/4/5/6-bit and FP4 variants are
+available via --w3a8/--w4a8/--w5a8/--w6a8/--w4a4/--nvfp4.
 
-    python quant_int8_auto.py SRC [DST.safetensors] [--dry-run] [options]
+    python quant_int8_convrot.py SRC [DST.safetensors] [--dry-run] [options]
 
 SRC: .safetensors (lazy) or torch pickle .pth/.pt/.ckpt (safe weights_only load, held in RAM).
-DST optional: defaults to SRC with bf16/fp16/fp32 -> int8_convrot (or _int8_convrot appended).
+DST: defaults to SRC with dtype token replaced by the format tag (or the tag appended).
 Auto-detect can't see token count M (small-M/windowed/audio layers get quantized anyway — size
-win, maybe not speed) or loader quirks (manual_cast/key-remap loaders -> loads but outputs garbage).
-So run --dry-run on an unfamiliar arch and use --min-gemm / --exclude as needed.
+win, maybe not speed) or loader quirks (manual_cast/key-remap -> loads but outputs garbage).
+Run --dry-run on an unfamiliar arch and use --min-gemm / --exclude as needed.
 """
 # ruff: noqa: T201  (print() is this CLI's output)
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -30,6 +32,13 @@ except ImportError:
 VALID_GS  = (256, 64, 16)                       # convrot Hadamard sizes; power-of-4, prefer largest
 CLIP_GRID = torch.linspace(0.55, 1.0, 80)
 FP8 = (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None))
+
+# NVFP4 (OCP FP4-E2M1): 16-column fp8-e4m3 block scale + one fp32 scale per tensor.
+NVFP4_BLOCK = 16
+NVFP4_F4_MAX = 6.0                              # E2M1 largest magnitude
+NVFP4_F8_MAX = 448.0                            # e4m3 largest finite
+NVFP4_F8_MAX_CODE = 0x7E                        # 0x7F is NaN
+NVFP4_OFFSETS = tuple(range(-2, 8))             # fp8 codes around amax/6 used by --scale-search
 
 def best_gs(k):
     return next((g for g in VALID_GS if k % g == 0), None)
@@ -90,22 +99,35 @@ def open_model(path):
         return safe_open(path, framework="pt", device="cpu")
     return _TorchReader(path)
 
-# Detection = quantize every eligible 2-D block linear, minus a name denylist. No projection-name
-# allowlist (fragile: every arch invents new names like to_qkv/add_q_proj/single_blocks.linear1).
-# adaLN MODULATION *is* quantized (it's a big M=batch GEMM that quantizes cleanly ~0.9%, and on
-# Qwen/Flux it's 18-33% of the model — no reason to leave it bf16). We only exclude what's genuinely
-# not a per-token GEMM worth quantizing: scale_shift buffers, rope/pos_embed, input embedders,
-# gate/router logits, M=1 timestep MLPs, output head/final. 1-D norms are dropped by not-2d already.
-# Careful bits: `embedder` (not `embed`) keeps `*_embeddings_connector` in; bare `gate` stays
-# (SwiGLU) — only gate_logits/router drop; `timestep`/`time` catch the M=1 embed but not the modulator.
+# Packed formats store K*bits/8 instead of K, so ComfyUI's shape-based arch detection
+# (comfy/model_detection.py) can fail to match before loading. Keep these names on int8:
+# context_dim (<block>.attn2.to_k), adm_in_channels (label_emb / class_embedding), and
+# input/output channels (embedder, img_in, conv_in, conditioning projections, timestep embed).
+DETECT_SENSITIVE = re.compile(
+    r"attn2\.to_k$"
+    r"|(?:^|[._])label_emb(?:\.|$)"
+    r"|class_embedding|add_embedding"
+    r"|x_embedder|img_in|input_proj|conv_in|latent_in"
+    r"|condition_proj|cond_in|cond_seq_linear"
+    r"|to_global_embed|to_timestep_embed|time_embedder"
+    r"|input_embedder|vision_in")
+
+# Detection = quantize every eligible 2-D block linear, minus a name denylist (no projection
+# allowlist: every arch invents new names). The rule is M: per-token GEMMs average their error
+# down; per-sample conditioning vectors (M=1-4) do not, so leave scale_shift, rope/pos_embed,
+# input embedders, gate/router logits, timestep MLPs, heads, adaLN modulation (Anima/SDXL),
+# text-side adapters (txtfusion/refiner_blocks) and VLM vision towers in bf16. Bare `modulation`
+# (SD3/Flux) is deliberately not listed — pass --exclude modulation if wanted. 1-D norms are
+# dropped by not-2d already. `embedder` keeps `*_embeddings_connector` in; bare `gate` stays.
 EXCLUDE_SEG = re.compile(
     r"scale_shift|rope|rotary|rel_pos|pos_?embed|embedder|"
     r"gate_logits|router|routing|logit|temperature|"
-    r"(?:^|_)time|temb|t_emb|guidance|register|refiner_blocks|adapter|"
-    r"(?:^|_)(?:final|head|proj_out|out_layer)(?:_|$)")
-# `refiner_blocks` = short-M text side-path (Krea txtfusion.refiner_blocks); main-stream refiners are
-# `*_refiner` (Boogu/Z-Image), kept. `adapter` = conditioning injection modules (Wan-Animate
-# face_adapter, ip/control adapters): tiny, identity/quality-critical, quantize worst -> leave bf16.
+    r"(?:^|_)time|temb|t_emb|guidance|register|refiner_blocks|txtfusion|adapter|"
+    r"(?:^|_)(?:final|head|proj_out|out_layer)(?:_|$)|"
+    r"(?i:adaln_modulation)|emb_layers|label_emb|mtp|visual")
+# Cross-segment companion to EXCLUDE_SEG: the first transformer/language layer takes the raw
+# embedding output, before normalization, so its activation statistics are unlike the rest.
+EXCLUDE_KEY = re.compile(r"(?:^|\.)layers\.0(?:\.|$)")
 
 def classify(key, shape):
     """Quantize every eligible 2-D block linear except the name denylist. Returns (bool, reason)."""
@@ -122,8 +144,10 @@ def classify(key, shape):
     # integer is a Sequential index on a top-level MLP (tmlp.0, img_emb.proj.1) -> not a block.
     if not any(segs[i].isdigit() for i in range(len(segs) - 1)):
         return (False, "not-in-indexed-block")
+    if EXCLUDE_KEY.search(key):
+        return (False, "denylist(layers.0)")
     if any(EXCLUDE_SEG.search(s) for s in segs):
-        return (False, "denylist(scale_shift/embed/gate/time/head/refiner_blocks/adapter)")
+        return (False, "denylist(scale_shift/embed/gate/time/head/adaln/adapter)")
     return (True, f"gs{gs}")
 
 # ---------------------------------------------------------------------------
@@ -167,29 +191,138 @@ def cq_tensor(gs):
     cfg = {"format": "int8_tensorwise", "convrot": True, "convrot_groupsize": gs}
     return torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8)
 
+# ---------------------------------------------------------------------------
+# W4A8 fp8 group-scale refinement
+#
+# fp8-e4m3 s_rel has only 3 mantissa bits (~6% scale error). comfy-kitchen already searches the
+# neighbouring code by decoded-level fit, but gates it on 6-bit; do the same here for 4-bit
+# (~1% lower weight error, no size cost). Mirrors its eager path without private symbols.
+# ---------------------------------------------------------------------------
+W4A8_E4M3_MAX = 0x7E
+W4A8_ROW_ELEMS = 1 << 22                         # cap fp32 working set per chunk
+
+def _w4a8_grid_levels(codebook, s_rel):
+    """int8 value each codebook level decodes to, per group."""
+    return (codebook.view(1, 1, -1) * s_rel.float().unsqueeze(-1)).round_().clamp_(-127, 127)
+
+def _w4a8_nearest(grouped, levels, target):
+    """Index of the nearest decoded level per element; target = grouped / s_channel."""
+    n, groups, gsize = grouped.shape
+    last = levels.shape[-1] - 1
+    lv = levels.reshape(n * groups, last + 1).contiguous()
+    tg = target.reshape(n * groups, gsize).contiguous()
+    pos = torch.searchsorted(lv, tg)
+    lo = (pos - 1).clamp(0, last)
+    hi = pos.clamp(0, last)
+    dlo = tg.sub(torch.gather(lv, 1, lo)).abs_()
+    dhi = tg.sub(torch.gather(lv, 1, hi)).abs_()
+    return torch.where(dhi < dlo, hi, lo).to(torch.int32).reshape(n, groups, gsize)
+
+@torch.no_grad()
+def _w4a8_search_scales(grouped, s_rel, s_channel, codebook):
+    """Per group, the fp8 neighbour of s_rel whose decoded levels minimize squared error."""
+    target = grouped / s_channel.view(-1, 1, 1)
+    raw = s_rel.view(torch.uint8)
+    cands = [s_rel.float(),
+             (raw - 1).clamp_(min=1).view(torch.float8_e4m3fn).float(),
+             (raw + 1).clamp_(max=W4A8_E4M3_MAX).view(torch.float8_e4m3fn).float()]
+    def score(c):
+        levels = _w4a8_grid_levels(codebook, c)
+        idx = _w4a8_nearest(grouped, levels, target)
+        err = torch.gather(levels, 2, idx.long()).sub_(target).pow_(2).sum(-1)
+        return c, err, idx
+    best_scale, best_err, best_idx = score(cands[0])
+    for c in cands[1:]:
+        c, err, idx = score(c)
+        better = err < best_err
+        torch.where(better, err, best_err, out=best_err)
+        torch.where(better, c, best_scale, out=best_scale)
+        torch.where(better.unsqueeze(-1), idx, best_idx, out=best_idx)
+    return best_scale.to(s_rel.dtype).contiguous(), best_idx
+
+def _w4a8_pack4(codes):
+    """int32 codes [N, K] -> int8 storage, two 4-bit codes per byte (even col in low nibble)."""
+    return ((codes[:, 0::2] & 0xF) | ((codes[:, 1::2] & 0xF) << 4)).to(torch.int8).contiguous()
+
+@torch.no_grad()
+def refine_w4a8_scales(p, wf, group_size, bits, convrot_groupsize=256):
+    """Re-pick fp8 group scales of a W4A8 quantization by grid-aware search.
+    Returns (packed-weight, new-params) or None if the layout is not searchable (bits != 4).
+    Chunked over rows; 6-bit is already searched by comfy-kitchen."""
+    if bits != 4 or p.codebook is None or p.correction is not None:
+        return None
+    n, k = wf.shape
+    h = _build_hadamard(convrot_groupsize, device=wf.device, dtype=torch.bfloat16)
+    cb = p.codebook.float()
+    s_rel, s_channel = p.scale, p.s_channel
+    row = max(1, W4A8_ROW_ELEMS // max(k, 1))
+    packed, srels = [], []
+    for r0 in range(0, n, row):
+        # bf16 rotation + .float() matches rotate_int8_convrot_weight -> grouped_weight exactly
+        rot = _rotate_weight(wf[r0:r0 + row].contiguous(), h, convrot_groupsize)
+        grouped = rot.float().view(rot.shape[0], k // group_size, group_size)
+        sr, codes = _w4a8_search_scales(grouped, s_rel[r0:r0 + row], s_channel[r0:r0 + row], cb)
+        packed.append(_w4a8_pack4(codes.view(-1, k).to(torch.int32)))
+        srels.append(sr)
+        del rot, grouped
+    return torch.cat(packed), dataclasses.replace(p, scale=torch.cat(srels))
+
+W4A4_GROUP = 64                                 # int4 MMA K-tile; not configurable
+
+@torch.no_grad()
+def quantize_w4a4(w, gs=None, device="cuda"):
+    """ConvRot W4A4: rotated int4 weight, fp32 scale per output row, int4 activations (EXPERIMENTAL).
+    No linear_dtype key in cfg -> ComfyUI takes the fused int4 branch; add linear_dtype:"int8"
+    for int8 activations. Keeps gs per layer, so K not divisible by 256 uses gs64 instead of
+    falling back to int8. Returns (tensors, cfg, relerr%, cosine)."""
+    from comfy_kitchen.tensor.convrot_w4a4 import (
+        dequantize_convrot_w4a4_weight, quantize_convrot_w4a4_weight)
+    gs = gs or 256
+    wf = w.to(device, torch.float32)
+    q, scale = quantize_convrot_w4a4_weight(
+        wf, convrot_groupsize=gs, quant_group_size=W4A4_GROUP)
+    deq = dequantize_convrot_w4a4_weight(
+        q, scale, convrot_groupsize=gs, quant_group_size=W4A4_GROUP)
+    cos = torch.nn.functional.cosine_similarity(deq.flatten(), wf.flatten(), dim=0).item()
+    relerr = ((deq - wf).norm() / wf.norm().clamp(min=1e-30)).item() * 100.0
+    tensors = {"weight": q.cpu(), "weight_scale": scale.cpu()}
+    cfg = {"format": "convrot_w4a4", "convrot_groupsize": gs}
+    return tensors, cfg, relerr, cos
+
 W_FORMATS = {3: "w3a8_int8", 4: "asym_w4a8_int8", 5: "w5a8_int8", 6: "w6a8_int8"}
 W_WARN = {3: 20.0, 4: 10.0, 5: 6.0, 6: 4.0}     # ~1.4x each width's normal relerr (15 / 7.3 / 4.1 / 2.3 %)
 
 @torch.no_grad()
-def quantize_w4a8(w, bits=4, group_size=None, device="cuda"):
-    """W4A8: ConvRot-rotated int4 weight with a Lloyd-Max codebook + fp8 group scales.
-    bits=3 (W3A8) uses an 8-entry codebook; bits=5/6 (W5A8/W6A8) are uniform, no codebook.
-    Activations quantize to int8 at runtime. Needs K divisible by 256 and N>=64.
-    Returns (out-tensor dict, comfy_quant cfg, relerr%)."""
+def quantize_w4a8(w, bits=4, group_size=None, device="cuda", scale_search=True):
+    """W3/W4/W5/W6A8: ConvRot-rotated int3/4/5/6 weight with a Lloyd-Max codebook (uniform at
+    5/6 bits) + fp8 group scales, int8 activations at runtime. Needs K divisible by 256, N>=64.
+    `scale_search` re-picks fp8 scales by decoded-level fit for 4-bit (6-bit is built into
+    comfy-kitchen). Returns (tensors, cfg, relerr%, relerr_before_search%)."""
     from comfy_kitchen.tensor import AsymW4A8Int8Layout, QuantizedTensor
     group_size = group_size or (32 if bits == 6 else 16)
     wf = w.to(device, torch.bfloat16)
     q, p = AsymW4A8Int8Layout.quantize(
         wf, group_size=group_size, convrot_groupsize=256,
         scale_dtype=torch.float8_e4m3fn, codebook=True, stochastic_rounding=0, bits=bits)
+    def relerr(qq, pp):
+        deq = QuantizedTensor(qq, "AsymW4A8Int8Layout", pp).dequantize().float()
+        return ((deq - wf.float()).norm() / wf.float().norm().clamp(min=1e-30)).item() * 100.0
+    err_base = relerr(q, p)
+    if scale_search:
+        # self-validating: keep the searched scales only if they actually dequantize better
+        r = refine_w4a8_scales(p, wf, group_size, bits)
+        if r is not None:
+            q2, p2 = r
+            if relerr(q2, p2) < err_base:
+                q, p = q2, p2
     deq = QuantizedTensor(q, "AsymW4A8Int8Layout", p).dequantize()
     tensors = {"weight": q.cpu(), "weight_s_rel": p.scale.cpu(), "weight_s_channel": p.s_channel.cpu()}
     if p.codebook is not None:
         tensors["weight_codebook"] = p.codebook.cpu()
     cfg = {"format": W_FORMATS[bits], "group_size": group_size,
            "convrot": True, "convrot_groupsize": 256}
-    relerr = ((deq.float() - wf.float()).norm() / wf.float().norm().clamp(min=1e-30)).item() * 100.0
-    return tensors, cfg, relerr
+    err = ((deq.float() - wf.float()).norm() / wf.float().norm().clamp(min=1e-30)).item() * 100.0
+    return tensors, cfg, err, err_base
 
 @torch.no_grad()
 def quantize_embedding(w, gs, device="cuda", chunk=32768):
@@ -211,11 +344,128 @@ def quantize_embedding(w, gs, device="cuda", chunk=32768):
     return torch.cat(qs), torch.cat(ss)
 
 # ---------------------------------------------------------------------------
+# NVFP4 (FP4 E2M1 microscaling) + per-block fp8 scale search
+#
+# Local port of comfy-kitchen's FP4 encoder (no torch dtype for FP4), so the block scale can be
+# searched before packing: --scale-search picks the best of NVFP4_OFFSETS fp8 codes per 16-column
+# block (~9.4% -> 8.1% weight error at zero size cost; --no-scale-search is bit-identical to
+# comfy-kitchen). No rotation: the runtime has no inverse transform to fold into a GEMM.
+# ---------------------------------------------------------------------------
+_F32_EBITS, _F32_MBITS, _F32_EXP_BIAS = 8, 23, 127
+_E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+             -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+_F4_LUT = None
+
+def _e2m1_codes(x):
+    """float32 -> uint8 E2M1 code per element, round-to-nearest-even (bit-faithful port)."""
+    ebits, mbits = 2, 1
+    exp_bias = (1 << (ebits - 1)) - 1
+    max_int = (1 << (ebits + mbits)) - 1
+    sign_mask = 1 << (ebits + mbits)
+    magic_adder = (1 << (_F32_MBITS - mbits - 1)) - 1
+    max_normal = 2 ** ((1 << ebits) - 1 - exp_bias) * ((1 << (mbits + 1)) - 1) / (2 ** mbits)
+    min_normal = 2 ** (1 - exp_bias)
+    denorm_exp = (_F32_EXP_BIAS - exp_bias) + (_F32_MBITS - mbits) + 1
+    denorm_mask_int = denorm_exp << _F32_MBITS
+    denorm_mask = torch.tensor(denorm_mask_int, dtype=torch.int32).view(
+        torch.float32).to(x.device)
+    xi = x.view(torch.int32)
+    sign = xi & -0x80000000
+    ax = xi ^ sign                                  # |x|, as int32
+    af = ax.view(torch.float32)
+    saturate = af >= max_normal
+    denormal = torch.logical_and(torch.logical_not(saturate), af < min_normal)
+    normal = torch.logical_not(torch.logical_or(saturate, denormal))
+    dcode = ((af + denorm_mask).view(torch.int32) - denorm_mask_int).to(torch.uint8)
+    ncode = ax + (((exp_bias - _F32_EXP_BIAS) << _F32_MBITS) + magic_adder)
+    ncode = ncode + ((ncode >> (_F32_MBITS - mbits)) & 1)
+    ncode = (ncode >> (_F32_MBITS - mbits)).to(torch.uint8)
+    out = torch.full_like(ax, max_int, dtype=torch.uint8)
+    out = torch.where(denormal, dcode, out)
+    out = torch.where(normal, ncode, out)
+    sign_code = (sign >> (_F32_MBITS + _F32_EBITS - mbits - ebits)).to(torch.uint8) & sign_mask
+    return out | sign_code
+
+def _e2m1_decode(codes):
+    """uint8 E2M1 codes -> float32 values (LUT cached per device)."""
+    global _F4_LUT
+    if _F4_LUT is None or _F4_LUT.device != codes.device:
+        _F4_LUT = torch.tensor(_E2M1_LUT, dtype=torch.float32, device=codes.device)
+    return _F4_LUT[codes.long()]
+
+def _pack_fp4(codes):
+    """Pack uint8 E2M1 codes 2-per-byte, HIGH nibble = even column (comfy-kitchen's order)."""
+    f = codes.reshape(-1)
+    return ((f[::2] << 4) | f[1::2]).view(*codes.shape[:-1], codes.shape[-1] // 2)
+
+def _to_blocked(sf):
+    """[N, K/16] block scale -> cuBLAS d-block layout, padded to 128x4 tiles."""
+    rows, cols = sf.shape
+    nr, nc = -(-rows // 128), -(-cols // 4)
+    pr, pc = nr * 128, nc * 4
+    if (rows, cols) != (pr, pc):
+        padded = torch.zeros((pr, pc), dtype=sf.dtype, device=sf.device)
+        padded[:rows, :cols] = sf
+    else:
+        padded = sf
+    blocks = padded.view(nr, 128, nc, 4).permute(0, 2, 1, 3)
+    return blocks.reshape(-1, 4, 32, 4).transpose(1, 2).reshape(pr, pc).contiguous()
+
+@torch.no_grad()
+def quantize_nvfp4(w, scale_search=True, device="cuda"):
+    """NVFP4: packed FP4-E2M1 weight + swizzled per-block-16 fp8 scale + per-tensor fp32 scale.
+    `scale_search` picks the best fp8 code per block (NVFP4_OFFSETS).
+    Returns (tensors, cfg, relerr%, cosine)."""
+    wf = w.to(device, torch.float32)
+    n, k = wf.shape
+    assert k % NVFP4_BLOCK == 0 and n % 16 == 0, f"NVFP4 shape {n}x{k} is not block-aligned"
+    nb = k // NVFP4_BLOCK
+    per_tensor = wf.abs().amax() / (NVFP4_F8_MAX * NVFP4_F4_MAX)
+    pt = per_tensor.clamp(min=2.0 ** -126)          # divisor only; the stored value is unclamped
+    blocks = wf.view(n, nb, NVFP4_BLOCK)
+    amax = blocks.abs().amax(dim=-1)
+    raw = ((amax / NVFP4_F4_MAX) / pt).clamp(max=NVFP4_F8_MAX).to(
+        torch.float8_e4m3fn).view(torch.uint8)     # nearest fp8 code of amax/6
+    best_mse = best_sf = best_codes = None
+    for d in (NVFP4_OFFSETS if scale_search else (0,)):
+        sf = (raw.to(torch.int16) + d).clamp(0, NVFP4_F8_MAX_CODE).to(
+            torch.uint8).view(torch.float8_e4m3fn).float()
+        total = pt * sf
+        zero = total == 0
+        safe = torch.where(zero, torch.ones_like(total), total)
+        q = torch.where(zero.unsqueeze(-1), torch.zeros_like(blocks),
+                        blocks / safe.unsqueeze(-1)).clamp(-NVFP4_F4_MAX, NVFP4_F4_MAX)
+        codes = _e2m1_codes(q.reshape(n, k).contiguous())
+        deq = _e2m1_decode(codes).view(n, nb, NVFP4_BLOCK) * total.unsqueeze(-1)
+        mse = (deq - blocks).pow(2).mean(dim=-1)   # per block: picks this block's code only
+        if best_codes is None:
+            best_mse = mse
+            best_sf, best_codes = sf.clone(), codes
+            continue
+        better = mse < best_mse
+        best_mse = torch.where(better, mse, best_mse)
+        best_sf = torch.where(better, sf, best_sf)
+        if better.any():
+            best_codes = torch.where(
+                better.unsqueeze(-1).expand(n, nb, NVFP4_BLOCK).reshape(n, k), codes, best_codes)
+    total = pt * best_sf
+    deq = _e2m1_decode(best_codes).view(n, nb, NVFP4_BLOCK) * total.unsqueeze(-1)
+    deq = deq.reshape(n, k)
+    cos = torch.nn.functional.cosine_similarity(deq.flatten(), wf.flatten(), dim=0).item()
+    relerr = ((deq - wf).norm() / wf.norm().clamp(min=1e-30)).item() * 100.0
+    tensors = {
+        "weight": _pack_fp4(best_codes).cpu(),
+        "weight_scale": _to_blocked(best_sf.to(torch.float8_e4m3fn)).cpu(),
+        "weight_scale_2": per_tensor.to(torch.float32).cpu(),
+    }
+    return tensors, {"format": "nvfp4"}, relerr, cos
+
+# ---------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
     ap.add_argument("dst", nargs="?", help="output .safetensors; if omitted, derived from SRC by "
-                    "replacing bf16/fp16/fp32 with int8_convrot (or appending _int8_convrot)")
+                     "replacing bf16/fp16/fp32 with the format tag (or appending it)")
     ap.add_argument("--dry-run", action="store_true", help="report the plan, write nothing")
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument("--w4a8", action="store_true",
@@ -231,32 +481,56 @@ def main():
     fmt.add_argument("--w6a8", action="store_true",
                      help="like --w4a8 but uniform 6-bit weights: ~3x lower weight error than "
                           "W4A8 at 0.78 vs 0.56 bytes/weight, same speed")
+    fmt.add_argument("--w4a4", action="store_true",
+                     help="EXPERIMENTAL, output is visibly degraded: rotated int4 weight, one fp32 "
+                          "scale per output row, int4 activations, 0.50 bytes/weight. Smaller than "
+                          "--w4a8 but much less accurate. Layers whose K is not a multiple of the "
+                          "convrot groupsize, or whose name is shape-detection-sensitive, fall back to int8")
+    fmt.add_argument("--nvfp4", action="store_true",
+                     help="NVFP4 (native Blackwell): FP4-E2M1 weights packed 2-per-byte, one fp8 "
+                          "scale per 16 columns + one fp32 scale per tensor, no rotation. ~8.1%% weight "
+                          "error, FP4 activations at runtime. Non-block-aligned / shape-detection-sensitive "
+                          "layers and embeddings stay int8. --scale-search is ON by default")
     ap.add_argument("--group-size", type=int, default=None,
-                    help="columns per fp8 group scale for --w3a8/--w4a8/--w5a8/--w6a8 (default 16, 32 for W6A8)")
+                     help="columns per fp8 group scale for --w3a8/--w4a8/--w5a8/--w6a8 (default 16, 32 for W6A8)")
+    ap.add_argument("--scale-search", action=argparse.BooleanOptionalAction, default=True,
+                     help="re-pick fp8 scales by decoded-level fit (ON by default): --w4a8 ~1%% lower "
+                          "weight error at no size cost (built into comfy-kitchen only at 6-bit); --nvfp4 "
+                          "best of 10 fp8 codes per 16-column block (~9.4%% -> 8.1%%). No effect on "
+                          "int8/--w3a8/--w5a8/--w6a8/--w4a4")
     ap.add_argument("--exclude", default=None, help="regex; matching layers are FORCED to passthrough")
     ap.add_argument("--include", default=None, help="regex; matching eligible layers are FORCED to quantize")
     ap.add_argument("--min-gemm", type=int, default=256,
-                    help="skip a layer if min(N,K) < this (default 256: a GEMM whose small side is "
-                         "under ~256 never beats bf16 at any M, so int8 is pure overhead). --min-gemm 0 disables.")
+                     help="skip a layer if min(N,K) < this (default 256: a GEMM whose small side is "
+                          "under ~256 never beats bf16 at any M, so int8 is pure overhead). --min-gemm 0 disables.")
     ap.add_argument("--quant-embeddings", action=argparse.BooleanOptionalAction, default=True,
-                    help="quantize token-embedding tables (embed_tokens, embed_tokens_per_layer, ...) "
-                         "per-ROW int8 (+rotation); ON by default (often the biggest size win). "
-                         "--no-quant-embeddings keeps them bf16.")
+                     help="quantize token-embedding tables (embed_tokens, embed_tokens_per_layer, ...) "
+                          "per-ROW int8 (+rotation); ON by default (often the biggest size win). "
+                          "--no-quant-embeddings keeps them bf16.")
     ap.add_argument("--mseclip", action="store_true", help="MSE-optimal clip instead of absmax for the CONVROT linears only (embeddings always absmax) (~2-3%% lower weight error, but a proxy — validate output before trusting it)")
     ap.add_argument("--downcast-fp32", action="store_true", help="downcast stray fp32 passthrough linears to compute dtype")
     ap.add_argument("--warn-thresh", type=float, default=None,
-                    help="warn on any quantized layer whose relerr%% exceeds this (default 2.0 for int8, "
-                         "20 / 10 / 6 / 4 for W3A8 / W4A8 / W5A8 / W6A8: ~1.4x their normal weight error)")
+                     help="warn on any quantized layer whose relerr%% exceeds this (default 2.0 for int8, "
+                          "20/10/6/4 for W3A8/W4A8/W5A8/W6A8, 20 for W4A4, 12 for NVFP4)")
     ap.add_argument("--verify-report", default=None, help="write the full per-layer (relerr, cos, gs) table to this path")
     args = ap.parse_args()
     bits = 3 if args.w3a8 else 5 if args.w5a8 else 6 if args.w6a8 else 4
     args.w4a8 = args.w4a8 or args.w3a8 or args.w5a8 or args.w6a8   # one grouped-int path, parametrized by bits
+    # Ignore format-specific flags with a note rather than silently applying nothing.
+    if args.mseclip and (args.w4a8 or args.w4a4 or args.nvfp4):
+        print("note: --mseclip only applies to int8 convrot linears; ignored for this format")
+    if not args.scale_search and (bits == 6 or not (args.w4a8 or args.nvfp4)):
+        print("note: --no-scale-search only applies to 4-bit --w4a8 and --nvfp4; ignored")
+    if args.group_size and not args.w4a8:
+        print("note: --group-size only applies to --w3a8/--w4a8/--w5a8/--w6a8; ignored")
     if args.warn_thresh is None:
-        args.warn_thresh = W_WARN[bits] if args.w4a8 else 2.0
+        args.warn_thresh = (W_WARN[bits] if args.w4a8 else
+                            (20.0 if args.w4a4 else (12.0 if args.nvfp4 else 2.0)))
     if not args.dst and not args.dry_run:
-        # derive dst from src: swap dtype token for int8_convrot (else append), always .safetensors
+        # derive dst from src: swap dtype token for the format tag (else append), always .safetensors
         base = os.path.splitext(os.path.basename(args.src))[0]
-        tag = f"w{bits}a8_convrot" if args.w4a8 else "int8_convrot"
+        tag = ("w4a4_convrot" if args.w4a4 else
+               (f"w{bits}a8_convrot" if args.w4a8 else ("nvfp4" if args.nvfp4 else "int8_convrot")))
         new = re.sub(r"(?i)(bf16|fp16|fp32)", tag, base)
         if new == base:
             new = base + "_" + tag
@@ -311,14 +585,35 @@ def main():
             qparams += shape[0] * shape[1]
         print(f"SRC {args.src}")
         print(f"compute/passthrough dtype: {target}")
-        fmt_label = (f"W{bits}A8+convrot (int8 fallback for K%256!=0 or N<64)" if args.w4a8
-                     else f"int8+convrot, {'MSE-clip' if args.mseclip else 'absmax'}")
+        fmt_label = ("W4A4+convrot, int4 activations; int8 fallback for non-convrot-aligned or "
+                     "shape-detect names" if args.w4a4 else
+                     (f"W{bits}A8+convrot"
+                      + (f", fp8 scale-search {'on' if args.scale_search else 'off'}" if bits == 4 else "")
+                      + " (int8 fallback for K%256!=0 or N<64)"
+                      if args.w4a8 else
+                      (f"NVFP4 fp4-e2m1 + per-block-16 fp8 scale, scale search "
+                       f"{'on' if args.scale_search else 'off'} (int8 fallback for N%16/K%16 != 0 "
+                       "or a shape-detect name)" if args.nvfp4
+                       else f"int8+convrot, {'MSE-clip' if args.mseclip else 'absmax'}")))
         print(f"\nQUANTIZE {len(plan)} layers ({fmt_label}):")
         for pat in sorted(by_pat):
             c, shape, gs = by_pat[pat]
             print(f"  x{c:<4d} gs{gs:<3d} {str(shape):16s} {pat}")
         gsdist = collections.Counter(gs for _, _, gs in plan)
-        print(f"  groupsizes: {dict(gsdist)}   quantized params: {qparams/1e9:.2f}B  (~{qparams/1e9:.1f} GB int8)")
+        gs_scale = args.group_size or 16
+        bpp = (1.0 if not (args.w4a8 or args.w4a4 or args.nvfp4) else
+               0.5 + 1.0 / NVFP4_BLOCK if args.nvfp4 else
+               0.5 if args.w4a4 else
+               bits / 8.0 + 1.0 / gs_scale)
+        print(f"  groupsizes: {dict(gsdist)}   quantized params: {qparams/1e9:.2f}B  "
+              f"(~{qparams*bpp/1e9:.1f} GB on disk at {bpp:.3f} B/weight)")
+        nvset = set()
+        if args.nvfp4:
+            nvset = {b for b, s, _ in plan
+                     if s[0] % 16 == 0 and s[1] % 16 == 0 and not DETECT_SENSITIVE.search(b)}
+            nv_p = sum(s[0] * s[1] for b, s, _ in plan if b in nvset)
+            print(f"  NVFP4: {len(nvset)} layers ({nv_p/1e9:.2f}B); int8 fallback: "
+                  f"{len(plan) - len(nvset)} layers ({'%.2fB' % ((qparams - nv_p)/1e9)})")
         if eplan:
             ep = sum(s[0] * s[1] for _, s in eplan)
             print(f"\nEMBEDDINGS {len(eplan)} table(s) per-row int8 (+rotation):")
@@ -337,6 +632,7 @@ def main():
         embed_set = {b for b, _ in eplan}
         out = {}
         nq = 0
+        n_downcast = 0
         t0 = time.time()
         errs = []            # (relerr%, cos, gs, base) per quantized layer
         for key in keys:
@@ -383,17 +679,48 @@ def main():
                 out[f"{base}.comfy_quant"] = torch.tensor(list(json.dumps(ecfg).encode("utf-8")), dtype=torch.uint8)
                 torch.cuda.empty_cache()
                 continue
-            if base in quant_set and args.w4a8 and best_gs(w.shape[1]) == 256 and w.shape[0] >= 64:
-                tensors, cfg, relerr = quantize_w4a8(w, bits, args.group_size)
+            gs4 = best_gs(w.shape[1]) if len(w.shape) == 2 else None
+            if (base in quant_set and args.w4a4 and gs4 is not None
+                    and not DETECT_SENSITIVE.search(base)):
+                tensors, cfg, relerr, cos = quantize_w4a4(w, gs4)
+                assert cos > 0.95, f"BROKEN quant (rotation/format?) {base} cos={cos:.5f} relerr={relerr:.2f}%"
                 if relerr > args.warn_thresh:
-                    print(f"  WARN high error: {base} W{bits}A8 relerr={relerr:.2f}%", flush=True)
+                    print(f"  WARN high error: {base} W4A4 relerr={relerr:.2f}%", flush=True)
+                errs.append((relerr, cos, gs4, base))
+                for suf, val in tensors.items():
+                    out[f"{base}.{suf}"] = val
+                out[f"{base}.comfy_quant"] = torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8)
+                nq += 1
+                if nq % 100 == 0:
+                    print(f"  {nq}/{len(plan)} ... {base} W4A4 relerr={relerr:.2f}%", flush=True)
+            elif (base in quant_set and args.w4a8 and len(w.shape) == 2
+                    and best_gs(w.shape[1]) == 256 and w.shape[0] >= 64
+                    and not DETECT_SENSITIVE.search(base)):
+                tensors, cfg, relerr, err_base = quantize_w4a8(
+                    w, bits, args.group_size, scale_search=args.scale_search)
+                gain = f" (fp8 scale search -{err_base - relerr:.3f}pp)" if relerr < err_base else ""
+                if relerr > args.warn_thresh:
+                    print(f"  WARN high error: {base} W{bits}A8 relerr={relerr:.2f}%{gain}", flush=True)
                 errs.append((relerr, 1.0, 256, base))
                 for suf, val in tensors.items():
                     out[f"{base}.{suf}"] = val
                 out[f"{base}.comfy_quant"] = torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8)
                 nq += 1
                 if nq % 100 == 0:
-                    print(f"  {nq}/{len(plan)} ... {base} W{bits}A8 relerr={relerr:.2f}%", flush=True)
+                    print(f"  {nq}/{len(plan)} ... {base} W{bits}A8 relerr={relerr:.2f}%{gain}", flush=True)
+            elif (base in quant_set and args.nvfp4 and len(w.shape) == 2
+                    and base in nvset):
+                tensors, cfg, relerr, cos = quantize_nvfp4(w, scale_search=args.scale_search)
+                assert cos > 0.99, f"BROKEN quant (format?) {base} cos={cos:.5f} relerr={relerr:.2f}%"
+                if relerr > args.warn_thresh:
+                    print(f"  WARN high error: {base} NVFP4 relerr={relerr:.2f}%", flush=True)
+                errs.append((relerr, cos, NVFP4_BLOCK, base))
+                for suf, val in tensors.items():
+                    out[f"{base}.{suf}"] = val
+                out[f"{base}.comfy_quant"] = torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8)
+                nq += 1
+                if nq % 100 == 0:
+                    print(f"  {nq}/{len(plan)} ... {base} NVFP4 relerr={relerr:.2f}%", flush=True)
             elif base in quant_set:
                 gs = best_gs(w.shape[1])
                 qd, scale = quantize_convrot(w, gs, mseclip=args.mseclip)
@@ -409,17 +736,22 @@ def main():
                 if nq % 100 == 0:
                     print(f"  {nq}/{len(plan)} ... {base} gs={gs} relerr={relerr:.2f}% cos={cos:.5f}", flush=True)
             else:
-                # passthrough: fp8 must be de-fp8'd; fp32 optionally downcast; else keep source dtype
+                # passthrough: fp8 must be de-fp8'd; fp32 optionally downcast; else keep source.
+                # `.scale` / excluded last segments are norm scales and modulation biases that
+                # only exist in fp32 because the checkpoint was — casting buys nothing.
                 if t.dtype in FP8:
                     out[key] = w.to(target)
                 elif t.dtype == torch.float32 and args.downcast_fp32 \
                         and not (base.endswith(".scale") or EXCLUDE_SEG.search(base.split(".")[-1])):
                     out[key] = w.to(target)
+                    n_downcast += 1
                 else:
                     out[key] = t
             torch.cuda.empty_cache()
         save_file(out, args.dst, metadata=dict(src_meta))
-        print(f"DONE: quantized {nq} layers, {len(out)} tensors, {time.time()-t0:.1f}s -> {args.dst}")
+        print(f"DONE: quantized {nq} layers, {len(out)} tensors, "
+              f"{n_downcast} fp32->{str(target).split('.')[-1]} downcast, "
+              f"{time.time()-t0:.1f}s -> {args.dst}")
 
         # ---- per-layer error report ----
         if errs:
